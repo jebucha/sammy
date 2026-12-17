@@ -1,0 +1,43 @@
+# Model roles for the run-change launcher.
+#
+# Copy this file to changes/config.yaml and fill in the models you want,
+# or start a run and let the setup step write the file for you.
+#
+# Precedence (highest first):
+#   1. instructions you give for this run
+#   2. ~/.config/agentic-workflow/config.yaml   (personal; setup never writes it)
+#   3. changes/config.yaml                      (this file's location; project-wide)
+# A higher level replaces a whole role — lists are never mixed across levels.
+#
+# Rules the launcher enforces when reading this file:
+#   - version must be 1
+#   - roles may only be: implementer, auditors, validators
+#   - via may only be: native, claude, opencode, manual
+#   - model must match ^[A-Za-z0-9][A-Za-z0-9._:/@#-]*$
+#   - a config names runners only, never commands
+#   - this file holds no credentials; each runner uses its own existing login
+
+version: 1
+
+roles:
+  # Who implements the change. "primary" means the model in the session
+  # where the run starts. Any other implementer is written like an auditor
+  # entry below.
+  implementer: primary
+
+  # Models that audit the plan. All auditors of a round review the same
+  # files at the same time (or in turn, if the harness cannot run them at
+  # the same time) and their reports are merged into one. Each entry:
+  #   via:   how the model is reached — native | claude | opencode | manual
+  #   model: the model name in that runner's own vocabulary
+  #          (for opencode: provider/model, e.g. anthropic/claude-sonnet-4-5)
+  auditors:
+    - { via: native, model: "<model name in this harness>" }
+    - { via: opencode, model: "<provider/model>" }
+
+  # Models that validate the implementation. Same shape as auditors.
+  # A validator must run in a session that did not implement the change;
+  # when no other model exists, a fresh session of the same model is used
+  # and the report says the review was not cross-model.
+  validators:
+    - { via: opencode, model: "<provider/model>" }

@@ -48,7 +48,7 @@ In full audit mode, resolve these values before reconnaissance:
 - **Skill directory**: the absolute directory containing this `SKILL.md`.
 - **Target**: the absolute repository root under review.
 - **Repo name**: a stable repository identifier from the directory or local Git remote.
-- **Output directory**: a new writable directory outside the target, defaulting to `~/security-audit-skill/<repo-name>/run-<N>`, where `<N>` is the next unused integer. Use a directory inside the target only when the user explicitly selects it and the parent verifies that version control ignores the whole directory. Otherwise stop and request an external path.
+- **Output directory**: a new writable directory, defaulting to `<target>/security_audits/<repo-name>/run-<N>`, where `<target>` is the target repository root and `<repo-name>` is the repo identifier above; `<N>` is the next unused integer, and the parent creates the directory when it does not exist. Audit artifacts may contain sensitive vulnerability details: state once that the user decides whether to version-control or gitignore this directory, and proceed regardless. The user may override the default with any custom directory, inside or outside the target.
 - **Source ref**: the reviewed commit and whether the worktree is dirty. Do not treat unreviewed generated or modified files as another revision.
 
 ### Write isolation
@@ -92,6 +92,8 @@ The coverage, prior-run, profile, and budget requirements in this section apply 
 ### Coverage and prior runs
 
 No one pass is complete. Build a deterministic coverage plan before hunting and update it after every agent result. [RECONNAISSANCE.md](RECONNAISSANCE.md) defines the stable coverage units and [HUNTING.md](HUNTING.md) defines coverage-critic waves. The parent alone updates the ledger.
+
+Prior runs are looked for under `<target>/security_audits/<repo-name>/`; a missing or empty directory means no prior runs.
 
 If prior runs exist, read every compatible `coverage-ledger.json` and `findings.json` before planning the current run:
 
