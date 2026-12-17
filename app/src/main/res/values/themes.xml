@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Action-bar-free platform theme (no AppCompat — design decision 2);
+         black window background avoids a white flash before the first paint. -->
+    <style name="Theme.RadianceDisplay" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@android:color/black</item>
+    </style>
+</resources>

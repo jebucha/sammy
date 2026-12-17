@@ -1,0 +1,35 @@
+# Model roles for the run-change launcher.
+# Created by the run-change setup step on 2026-12-17 from templates/config.example.yaml.
+#
+# Precedence (highest first):
+#   1. instructions you give for this run
+#   2. ~/.config/agentic-workflow/config.yaml   (personal; setup never writes it)
+#   3. changes/config.yaml                      (this file's location; project-wide)
+# A higher level replaces a whole role — lists are never mixed across levels.
+#
+# Rules the launcher enforces when reading this file:
+#   - version must be 1
+#   - roles may only be: implementer, auditors, validators
+#   - via may only be: native, claude, opencode, manual
+#   - model must match ^[A-Za-z0-9][A-Za-z0-9._:/@#-]*$
+#   - a config names runners only, never commands
+#   - this file holds no credentials; each runner uses its own existing login
+
+version: 1
+
+roles:
+  # The model in the session where the run starts implements the change.
+  implementer: primary
+
+  # Two auditors from different providers review the plan in parallel,
+  # reached headless through the opencode CLI with the read-only reviewer config.
+  auditors:
+    - { via: opencode, model: "openrouter/deepseek/deepseek-v4.1-flash-1214" }
+    - { via: opencode, model: "openrouter/meta/muse-ember-1.1" }
+
+  # Validation runs in a session that did not implement the change —
+  # here a different model from the implementer (the primary).
+  # Shares auditor 1's model by choice; that is allowed — the separation
+  # the spec requires is from the implementer, not from the auditors.
+  validators:
+    - { via: opencode, model: "openrouter/deepseek/deepseek-v4.1-flash-1214" }

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Cleartext denied everywhere by default; the single exception is scoped to the
+     radiance host (design decision 5). Asserted structurally by T-RADIANCE-DISPLAY-008. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain>192.168.1.79</domain>
+    </domain-config>
+</network-security-config>

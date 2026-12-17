@@ -1,0 +1,8 @@
+# Gradle / Android build outputs
+build/
+.gradle/
+local.properties
+*.iml
+
+# Acceptance-run screencap evidence (default evidence dir of scripts/on-device-checks.sh)
+evidence/
