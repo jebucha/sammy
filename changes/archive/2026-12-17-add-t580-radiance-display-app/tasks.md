@@ -36,4 +36,4 @@
 ## 5. Record + commit
 
 - [x] 5.1 Write `as-built.md` in this change folder: toolchain versions (JDK, SDK, AGP/Gradle pins), APK SHA-256, acceptance results 4.1–4.9 with evidence paths, and any deviations from this design. — Done 2026-12-17: as-built.md written (toolchain pins, APK SHA-256, acceptance results 4.1-4.9 with evidence paths, deviations D1-D8, keyguard/doze findings, operational notes).
-- [ ] 5.2 Commit to git: project code + wrapper + `scripts/on-device-checks.sh` + this change's workflow files (build outputs excluded via `.gitignore`).
+- [x] 5.2 Commit to git: project code + wrapper + `scripts/on-device-checks.sh` + this change's workflow files (build outputs excluded via `.gitignore`). — Done 2026-12-17: owner committed e8da662 "Add Radiance Display app (add-t580-radiance-display-app)" (code + wrapper + scripts + workflow files; build outputs excluded via .gitignore). Checkbox flipped by the run after the commit landed.
