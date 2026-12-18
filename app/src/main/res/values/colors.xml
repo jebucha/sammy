@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="ic_launcher_background">#101418</color>
+    <!-- Inline validation error on the settings screen (design decision 3). -->
+    <color name="error_red">#FFCF6679</color>
 </resources>

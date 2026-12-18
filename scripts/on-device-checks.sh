@@ -13,7 +13,9 @@ COMPONENT="org.sammy.radiance/.MainActivity"
 TAG="RadianceDisplay"
 APK="app/build/outputs/apk/debug/app-debug.apk"
 SERIAL="${RADIANCE_SERIAL:-52038eabb840a3dd}"
-# Must match RADIANCE_URL in MainActivity.kt (design decision 8).
+# Script-side copy of the app's default URL (DEFAULT_URL in MainActivity.kt,
+# design decision 1); the app itself reads the URL from its SharedPreferences
+# at runtime — see the change-url subcommand.
 RADIANCE_URL="http://192.168.1.79:8000/"
 
 SUBCMD="${1:-}"
@@ -32,6 +34,9 @@ Subcommands:
   recover          Wi-Fi off then on; assert load-success marker returns (T-RADIANCE-DISPLAY-004)
   recover-server   simulated server outage (tablet-side iptables block); retry then success markers (T-RADIANCE-DISPLAY-005)
   persist          force-stop + relaunch; before/after screencaps (T-RADIANCE-DISPLAY-007)
+  settings-gesture  hold gesture opens Settings; field shows the stored URL; back returns (T-RADIANCE-DISPLAY-011)
+  settings-invalid  invalid URL rejected inline; stored URL unchanged (T-RADIANCE-DISPLAY-013)
+  change-url        full URL-change cycle: invalid rejected, change persists across restart and reboot, default restored (T-RADIANCE-DISPLAY-012)
 
 Device serial: RADIANCE_SERIAL env var (default $SERIAL)
 Evidence dir:  [evidence-dir] (default ./evidence)
@@ -68,6 +73,27 @@ assert_resumed() {
     resumed_ok || fail "resumed activity is not $PKG (current focus: $(focus_line))"
 }
 
+activity_foreground() {
+    # activity_foreground <SimpleActivityName> — true when the activity is the
+    # foreground (resumed) app. The window-focus line shows the component as
+    # "pkg/pkg.Activity"; the focused-app line shows "pkg/.Activity" — and on a
+    # dozing screen the focus window is NotificationShade while the app stays
+    # the focused app (as-built D6 of the previous change), so match either.
+    focus_line | grep -q "$PKG/$PKG.$1" || focus_line | grep -q "$PKG/\.$1"
+}
+
+wait_foreground() {
+    # wait_foreground <SimpleActivityName> <timeout-seconds> — poll until the
+    # activity is foreground (post-boot launches can be slow); non-zero on timeout.
+    local name="$1" timeout="$2"
+    local deadline=$((SECONDS + timeout))
+    while (( SECONDS < deadline )); do
+        activity_foreground "$name" && return 0
+        sleep 2
+    done
+    activity_foreground "$name"
+}
+
 screencap() {
     local name="$1" out
     mkdir -p "$EVIDENCE_DIR"
@@ -83,11 +109,13 @@ dev_logcat_tag() {
 
 wait_for_marker() {
     # wait_for_marker <substring> <timeout-seconds>
+    # Fixed-string match: markers are log literals, and the change-url markers
+    # contain regex metacharacters (e.g. '?src=').
     local marker="$1"
     local timeout="$2"
     local deadline=$((SECONDS + timeout))
     while (( SECONDS < deadline )); do
-        dev_logcat_tag | grep -q "$marker" && return 0
+        dev_logcat_tag | grep -Fq "$marker" && return 0
         sleep 2
     done
     return 1
@@ -98,12 +126,30 @@ wake_screen() {
     # keyevents need the display on. A locked keyguard shows over the app and keeps
     # its window invisible (which also voids FLAG_KEEP_SCREEN_ON), so dismiss it
     # (non-secure lock) when it is showing (owner decision 2026-12-17).
-    dev input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
-    sleep 1
-    if dev shell dumpsys window 2>/dev/null | tr -d '\r' | grep -q 'isKeyguardShowing=true'; then
-        dev input keyevent 82 >/dev/null 2>&1 || true
+    # Poll both states: right after KEYCODE_WAKEUP the keyguard can still be
+    # animating in, so a one-shot check races it (observed 2026-12-18: the dump
+    # then captured the SystemUI scrim and no app view).
+    local i
+    for ((i = 0; i < 5; i++)); do
+        dev shell dumpsys power 2>/dev/null | tr -d '\r' | grep -q 'mWakefulness=Awake' && break
+        sh_dev input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
         sleep 1
-    fi
+    done
+    # Keyguard dismissal: observed 2026-12-18 that adb-only dismissal is not
+    # reliable on this tablet (KEYCODE_MENU, swipe-up, and HOME all no-op while
+    # a lock is configured), and while the keyguard shows the effective screen
+    # timeout is a 10 s WindowManager override. Poll patiently instead: retry
+    # KEYCODE_MENU each cycle and allow up to 60 s for a human to unlock by
+    # hand; fail clearly when nobody can.
+    local deadline=$((SECONDS + 60))
+    while (( SECONDS < deadline )); do
+        if ! dev shell dumpsys window 2>/dev/null | tr -d '\r' | grep -q 'isKeyguardShowing=true'; then
+            return 0
+        fi
+        sh_dev input keyevent 82 >/dev/null 2>&1 || true
+        sleep 2
+    done
+    fail "keyguard is still showing after 60s of wake attempts — unlock the tablet by hand (or set the screen lock to None) and rerun"
 }
 
 ensure_app_foreground() {
@@ -112,6 +158,207 @@ ensure_app_foreground() {
         sleep 2
     fi
     assert_resumed
+}
+
+# --- Settings-screen helpers (design decision 7) -----------------------------
+
+ensure_display_foreground() {
+    # Like ensure_app_foreground but asserts MainActivity specifically: the
+    # settings subcommands must start the hold gesture from the display, not
+    # from a stale SettingsActivity (same package, so resumed_ok matches both).
+    if ! activity_foreground MainActivity; then
+        sh_dev am start -n "$COMPONENT" -W >/dev/null || fail "am start -n $COMPONENT failed"
+        sleep 2
+    fi
+    activity_foreground MainActivity || fail "MainActivity is not resumed (focus: $(focus_line))"
+}
+
+assert_settings_open() {
+    activity_foreground SettingsActivity || fail "Settings did not open (focus: $(focus_line))"
+}
+
+assert_display_resumed() {
+    activity_foreground MainActivity || fail "the display did not resume (focus: $(focus_line))"
+}
+
+uia_dump() {
+    # The current window hierarchy as XML; retries once (uiautomator dump can
+    # fail while the window is still animating).
+    local i
+    for ((i = 0; i < 2; i++)); do
+        if sh_dev uiautomator dump /sdcard/radiance_ui.xml >/dev/null 2>&1; then
+            sh_dev cat /sdcard/radiance_ui.xml | tr -d '\r'
+            return 0
+        fi
+        sleep 2
+    done
+    fail "uiautomator dump failed twice"
+}
+
+ui_center() {
+    # ui_center <resource-id-name> — "cx cy" of the view's center; reads the
+    # window-hierarchy XML on stdin; exits 1 when the view is absent.
+    python3 -c '
+import sys, re
+name = sys.argv[1]
+xml = sys.stdin.read()
+m = re.search(r"resource-id=\"(?:[^\"]*:id/)?" + re.escape(name) + r"\"[^>]*?bounds=\"\[(\d+),(\d+)\]\[(\d+),(\d+)\]\"", xml)
+if not m:
+    sys.exit(1)
+x1, y1, x2, y2 = map(int, m.groups())
+print((x1 + x2) // 2, (y1 + y2) // 2)
+' "$1"
+}
+
+ui_text() {
+    # ui_text <resource-id-name> — the view's text attribute; reads the
+    # window-hierarchy XML on stdin; exits 1 when the view is absent. A GONE
+    # view is absent from the dump, so presence means the view is visible.
+    # The text attribute can precede the resource-id in the node, so the whole
+    # node tag is scoped out before extracting the text.
+    python3 -c '
+import sys, re
+name = sys.argv[1]
+xml = sys.stdin.read()
+m = re.search(r"resource-id=\"(?:[^\"]*:id/)?" + re.escape(name) + r"\"", xml)
+if not m:
+    sys.exit(1)
+start = xml.rfind("<", 0, m.start())
+end = xml.find(">", m.end())
+node = xml[start:end + 1] if start != -1 and end != -1 else ""
+t = re.search(r"text=\"([^\"]*)\"", node)
+sys.stdout.write(t.group(1) if t else "")
+' "$1"
+}
+
+open_settings_via_gesture() {
+    # Simulate the ~3 s hold at screen center (design decision 4); Settings
+    # must open (T-RADIANCE-DISPLAY-011).
+    wake_screen
+    ensure_display_foreground
+    # Center in the coordinate space `input` uses (the rotated logical space):
+    # the content view's bounds from the live hierarchy. `wm size` reports the
+    # native size and can disagree with the input space after a rotation.
+    local xml pos cx cy
+    xml="$(uia_dump)"
+    pos="$(printf '%s' "$xml" | ui_center content)" || fail "could not read the screen center from the UI dump"
+    cx="${pos%% *}"; cy="${pos#* }"
+    log "hold gesture: input swipe $cx $cy $cx $cy 3500"
+    sh_dev input swipe "$cx" "$cy" "$cx" "$cy" 3500
+    sleep 2
+    assert_settings_open
+}
+
+clear_url_field() {
+    # Clear the URL field: focus it, cursor to end, delete every character
+    # (the field is pre-filled with the stored URL — design decision 7: an
+    # appended invalid suffix could otherwise leave the URL valid).
+    local xml pos cx cy text n i
+    xml="$(uia_dump)"
+    pos="$(printf '%s' "$xml" | ui_center url_field)" || fail "url_field not found in the UI dump"
+    cx="${pos%% *}"; cy="${pos#* }"
+    text="$(printf '%s' "$xml" | ui_text url_field)"
+    sh_dev input tap "$cx" "$cy"
+    sleep 1
+    sh_dev input keyevent KEYCODE_MOVE_END
+    n=$(( ${#text} + 20 ))
+    log "clearing url_field ($n KEYCODE_DEL for a '$text' field)"
+    for ((i = 0; i < n; i++)); do
+        sh_dev input keyevent KEYCODE_DEL
+    done
+}
+
+tap_view() {
+    # tap_view <resource-id-name> — re-dump (the soft keyboard may have resized
+    # the layout) and tap the view's center.
+    local xml pos cx cy
+    xml="$(uia_dump)"
+    pos="$(printf '%s' "$xml" | ui_center "$1")" || fail "$1 not found in the UI dump"
+    cx="${pos%% *}"; cy="${pos#* }"
+    sh_dev input tap "$cx" "$cy"
+    sleep 1
+}
+
+exit_settings() {
+    # Leave the settings screen: the first BACK dismisses the soft keyboard
+    # when it is showing, the next BACK exits the activity.
+    sh_dev input keyevent KEYCODE_BACK
+    sleep 1
+    if activity_foreground SettingsActivity; then
+        sh_dev input keyevent KEYCODE_BACK
+        sleep 1
+    fi
+    assert_display_resumed
+}
+
+# --- Stored-URL reads (design decision 7) ------------------------------------
+# The app stores the URL in its SharedPreferences; the checks read it back to
+# prove what was actually persisted. Reads go through run-as (the debug build
+# is debuggable); a missing prefs file or key means the default URL — an
+# upgrade from 0.1.0 has no prefs file until the first successful Save. When
+# run-as is unavailable, the script falls back to adb root + a direct read,
+# with an EXIT trap that unroots on every exit path (the rs_restore pattern,
+# validation VD-6 of the previous change).
+
+RUN_AS_PROBED=""
+run_as_works() {
+    if [ -z "$RUN_AS_PROBED" ]; then
+        RUN_AS_PROBED=0
+        if sh_dev run-as "$PKG" id >/dev/null 2>&1; then
+            RUN_AS_PROBED=1
+        fi
+    fi
+    [ "$RUN_AS_PROBED" = 1 ]
+}
+
+ROOT_ESCALATED=0
+prefs_restore() {
+    dev unroot >/dev/null 2>&1 || true
+}
+
+escalate_for_prefs() {
+    # Install the trap BEFORE the escalation so no failure path between adb
+    # root and the root check can leave adbd rooted (rs_restore pattern).
+    if [ "$ROOT_ESCALATED" = 0 ]; then
+        trap prefs_restore EXIT
+        if ! sh_dev id 2>/dev/null | tr -d '\r' | grep -q '^uid=0('; then
+            dev root >/dev/null 2>&1 || true
+            sleep 2
+            dev wait-for-device >/dev/null 2>&1 || true
+            sleep 1
+        fi
+        sh_dev id 2>/dev/null | tr -d '\r' | grep -q '^uid=0(' || \
+            fail "run-as is unavailable and the tablet shell is not root — cannot read the stored URL"
+        ROOT_ESCALATED=1
+    fi
+}
+
+stored_url() {
+    # Print the radiance URL currently stored in the app's settings.
+    local xml="" url=""
+    if run_as_works; then
+        # A missing file is a valid state (no successful Save yet): cat's error
+        # goes to stderr and is discarded, leaving xml empty => default URL.
+        xml="$(sh_dev run-as "$PKG" cat shared_prefs/radiance_prefs.xml 2>/dev/null | tr -d '\r' || true)"
+    else
+        escalate_for_prefs
+        xml="$(sh_dev cat "/data/data/$PKG/shared_prefs/radiance_prefs.xml" 2>/dev/null | tr -d '\r' || true)"
+    fi
+    url="$(printf '%s' "$xml" | python3 -c '
+import sys
+import xml.etree.ElementTree as E
+raw = sys.stdin.read().strip()
+if raw:
+    try:
+        root = E.fromstring(raw)
+        for el in root.findall("string"):
+            if el.get("name") == "radiance_url":
+                print(el.text or "")
+                break
+    except E.ParseError:
+        pass
+')"
+    printf '%s\n' "${url:-$RADIANCE_URL}"
 }
 
 cmd_install() {
@@ -325,15 +572,140 @@ cmd_persist() {
     log "must show the same stored radiance state (localStorage/cookie-backed)."
 }
 
+cmd_settings_gesture() {
+    require_device
+    require_app_installed
+    open_settings_via_gesture
+    # The field shows the stored URL.
+    local stored shown xml
+    stored="$(stored_url)"
+    xml="$(uia_dump)"
+    shown="$(printf '%s' "$xml" | ui_text url_field)"
+    [ "$shown" = "$stored" ] || fail "url_field shows '$shown', expected the stored URL '$stored'"
+    log "settings-gesture: hold opened Settings; field shows the stored URL ($stored)."
+    exit_settings
+    log "settings-gesture: back returned to the display."
+}
+
+cmd_settings_invalid() {
+    require_device
+    require_app_installed
+    local before after xml err
+    before="$(stored_url)"
+    open_settings_via_gesture
+    clear_url_field
+    # An invalid value: ftp scheme — rejected by the validator (design decision 5).
+    sh_dev input text "ftp://192.168.1.79/"
+    sleep 1
+    tap_view save_button
+    sleep 2
+    # The inline error is displayed...
+    assert_settings_open
+    xml="$(uia_dump)"
+    err="$(printf '%s' "$xml" | ui_text url_error)" || fail "url_error is not displayed after the invalid Save"
+    [ -n "$err" ] || fail "url_error has no text"
+    # ...and the stored URL is unchanged.
+    after="$(stored_url)"
+    [ "$after" = "$before" ] || fail "stored URL changed on the invalid Save ($before -> $after)"
+    log "settings-invalid: invalid value rejected inline ('$err'); stored URL unchanged ($after)."
+    exit_settings
+    log "settings-invalid: passed."
+}
+
+cmd_change_url() {
+    require_device
+    require_app_installed
+    local default_url="$RADIANCE_URL"
+    local changed_url="http://192.168.1.79:8000/?src=settings-check"
+    local before after xml err boot deadline
+
+    open_settings_via_gesture
+
+    # (a) Invalid value: inline error shown, stored URL unchanged.
+    before="$(stored_url)"
+    clear_url_field
+    sh_dev input text "ftp://192.168.1.79/"
+    sleep 1
+    tap_view save_button
+    sleep 2
+    assert_settings_open
+    xml="$(uia_dump)"
+    err="$(printf '%s' "$xml" | ui_text url_error)" || fail "(a) url_error is not displayed after the invalid Save"
+    [ -n "$err" ] || fail "(a) url_error has no text"
+    after="$(stored_url)"
+    [ "$after" = "$before" ] || fail "(a) stored URL changed on the invalid Save ($before -> $after)"
+    log "(a) invalid input rejected inline ('$err'); stored URL unchanged."
+
+    # (b) Valid change: clear logcat first so the load marker cannot match a
+    # stale entry, save, assert the new URL loads and is persisted.
+    clear_url_field
+    sh_dev logcat -c 2>/dev/null || true
+    sh_dev input text "$changed_url"
+    sleep 1
+    tap_view save_button
+    sleep 2
+    wait_foreground MainActivity 15 || fail "(b) the display did not resume after saving"
+    wait_for_marker "load: $changed_url" 30 || fail "(b) no load marker for the changed URL within 30s"
+    after="$(stored_url)"
+    [ "$after" = "$changed_url" ] || fail "(b) stored URL is '$after', expected '$changed_url'"
+    log "(b) changed URL saved, loaded (logcat marker), and persisted in the prefs."
+
+    # (c) Survives a force-stop and relaunch.
+    sh_dev am force-stop "$PKG"
+    sh_dev logcat -c 2>/dev/null || true
+    sh_dev am start -n "$COMPONENT" -W >/dev/null || fail "(c) am start failed"
+    wait_foreground MainActivity 20 || fail "(c) MainActivity is not resumed after the relaunch"
+    wait_for_marker "load: $changed_url" 60 || fail "(c) the changed URL did not load after the relaunch"
+    log "(c) the changed URL survived force-stop + relaunch."
+
+    # (d) Survives a device reboot. The app does not autostart; launch it.
+    log "(d) rebooting the tablet..."
+    dev reboot
+    dev wait-for-device >/dev/null
+    deadline=$((SECONDS + 180))
+    boot=""
+    while (( SECONDS < deadline )); do
+        boot="$(sh_dev getprop sys.boot_completed 2>/dev/null | tr -d '\r[:space:]' || true)"
+        [ "$boot" = 1 ] && break
+        sleep 5
+    done
+    [ "$boot" = 1 ] || fail "(d) the device did not finish rebooting within 180s"
+    wake_screen
+    sleep 3
+    sh_dev logcat -c 2>/dev/null || true
+    sh_dev am start -n "$COMPONENT" -W >/dev/null || fail "(d) am start failed"
+    wait_foreground MainActivity 30 || fail "(d) MainActivity is not resumed after the reboot"
+    wait_for_marker "load: $changed_url" 90 || fail "(d) the changed URL did not load after the reboot"
+    log "(d) the changed URL survived a device reboot."
+
+    # (e) Restore the default URL through the same UI path.
+    open_settings_via_gesture
+    clear_url_field
+    sh_dev logcat -c 2>/dev/null || true
+    sh_dev input text "$default_url"
+    sleep 1
+    tap_view save_button
+    sleep 2
+    wait_foreground MainActivity 15 || fail "(e) the display did not resume after saving"
+    wait_for_marker "load: $default_url" 30 || fail "(e) the restored URL did not load within 30s"
+    after="$(stored_url)"
+    [ "$after" = "$default_url" ] || fail "(e) stored URL is '$after', expected the default '$default_url'"
+    log "(e) default URL restored through the settings UI."
+    log "change-url: full cycle passed — invalid rejected, change persisted across restart and reboot, default restored."
+}
+
 case "$SUBCMD" in
-    install)        cmd_install ;;
-    launch)         cmd_launch ;;
-    rotate)         cmd_rotate ;;
-    display)        cmd_display ;;
-    back)           cmd_back ;;
-    recover)        cmd_recover ;;
-    recover-server) cmd_recover_server ;;
-    persist)        cmd_persist ;;
-    ""|-h|--help)   usage ;;
-    *)              log "unknown subcommand: $SUBCMD"; usage ;;
+    install)          cmd_install ;;
+    launch)           cmd_launch ;;
+    rotate)           cmd_rotate ;;
+    display)          cmd_display ;;
+    back)             cmd_back ;;
+    recover)          cmd_recover ;;
+    recover-server)   cmd_recover_server ;;
+    persist)          cmd_persist ;;
+    settings-gesture) cmd_settings_gesture ;;
+    settings-invalid) cmd_settings_invalid ;;
+    change-url)       cmd_change_url ;;
+    ""|-h|--help)     usage ;;
+    *)                log "unknown subcommand: $SUBCMD"; usage ;;
 esac

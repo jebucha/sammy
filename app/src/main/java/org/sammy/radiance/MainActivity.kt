@@ -1,6 +1,8 @@
 package org.sammy.radiance
 
 import android.app.Activity
+import android.content.Intent
+import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.net.ConnectivityManager
 import android.net.Network
@@ -8,6 +10,8 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.view.MotionEvent
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
@@ -18,9 +22,17 @@ import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import kotlin.math.abs
 
-/** The single URL this app displays (design decision 8). */
-const val RADIANCE_URL = "http://192.168.1.79:8000/"
+/** Default radiance URL for fresh installs (design decision 1). */
+const val DEFAULT_URL = "http://192.168.1.79:8000/"
+
+/** SharedPreferences store for the owner-configurable URL (design decision 1). */
+internal const val PREFS_NAME = "radiance_prefs"
+internal const val KEY_URL = "radiance_url"
+
+/** Hold duration for the settings entry gesture (design decision 4). */
+private const val HOLD_TIMEOUT_MS = 3_000L
 
 /** Log tag; the markers double as acceptance evidence (design decision 6). */
 private const val TAG = "RadianceDisplay"
@@ -40,6 +52,29 @@ class MainActivity : Activity() {
     private var lastLoadFailed = false
     private var pageLoadedEver = false
     private var networkAvailable = true
+    private lateinit var prefs: SharedPreferences
+
+    /** The URL last passed through [loadRadiance] (design decision 2). */
+    private var currentUrl = DEFAULT_URL
+
+    /** Hold-gesture state (design decision 4). */
+    private var settingsOpening = false
+    private var holdX = 0f
+    private var holdY = 0f
+    // ViewConfiguration.get(this) needs an attached context — the base context
+    // is null during construction, so this must not run in a field initializer;
+    // lazy defers it to the first touch.
+    private val touchSlopPx by lazy { ViewConfiguration.get(this).scaledTouchSlop }
+
+    /** Opens Settings when the ~3 s hold completes; the flag keeps it from stacking
+     *  two settings instances (design decision 4). */
+    private val openSettingsOnHold = Runnable {
+        if (!settingsOpening) {
+            settingsOpening = true
+            Log.i(TAG, "hold gesture - opening settings")
+            startActivity(Intent(this, SettingsActivity::class.java))
+        }
+    }
 
     /** Immediate retry when connectivity returns (design decision 6). */
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
@@ -56,7 +91,7 @@ class MainActivity : Activity() {
                 retryAttempts = 0
                 cancelPendingRetry()
                 lastLoadFailed = false
-                webView.loadUrl(RADIANCE_URL)
+                loadRadiance(storedUrl())
             }
         }
     }
@@ -98,6 +133,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         // Instance method (verified against android.jar: no static variant exists).
         CookieManager.getInstance().setAcceptCookie(true)
         webView = createWebView()
@@ -110,11 +146,22 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        settingsOpening = false
         applyImmersiveMode()
-        // Reload only when no page was ever loaded (design decision 6); otherwise the
-        // displayed page is left untouched.
-        if (!pageLoadedEver) {
-            webView.loadUrl(RADIANCE_URL)
+        val stored = storedUrl()
+        if (stored != currentUrl) {
+            // URL-change path (design decision 2): stale-URL backoff state must not
+            // leak into the new URL — cancel the pending retry and reset first.
+            // Checked before pageLoadedEver so a URL change made before the first
+            // successful load also clears the old URL's backoff state.
+            cancelPendingRetry()
+            retryAttempts = 0
+            lastLoadFailed = false
+            loadRadiance(stored)
+        } else if (!pageLoadedEver) {
+            // 0.1.0 semantics preserved (design decision 2): a plain reload of the
+            // stored URL with the retry state untouched.
+            loadRadiance(stored)
         }
     }
 
@@ -130,6 +177,32 @@ class MainActivity : Activity() {
         // Consumed on purpose: a dedicated display must not be accidentally exited
         // (spec requirement "No accidental exit"). targetSdk 32 also routes the back
         // gesture through this method (predictive back applies to targetSdk 33+).
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        // The hold detector sees touches before the WebView consumes them, so the
+        // gesture works over page content (design decision 4). The standard
+        // GestureDetector long-press (~500 ms) is deliberately NOT used: it would
+        // collide with WebView text selection.
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                holdX = ev.rawX
+                holdY = ev.rawY
+                handler.postDelayed(openSettingsOnHold, HOLD_TIMEOUT_MS)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                handler.removeCallbacks(openSettingsOnHold)
+            }
+            else -> {
+                // Movement beyond touch-slop is not a hold.
+                if (abs(ev.rawX - holdX) > touchSlopPx ||
+                    abs(ev.rawY - holdY) > touchSlopPx
+                ) {
+                    handler.removeCallbacks(openSettingsOnHold)
+                }
+            }
+        }
+        return super.dispatchTouchEvent(ev)
     }
 
     override fun onPause() {
@@ -170,7 +243,20 @@ class MainActivity : Activity() {
         retryAttempts = 0
         lastLoadFailed = false
         applyImmersiveMode()
-        webView.loadUrl(RADIANCE_URL)
+        loadRadiance(storedUrl())
+    }
+
+    /** The URL currently stored in the app's settings (design decision 1). */
+    private fun storedUrl(): String = prefs.getString(KEY_URL, DEFAULT_URL) ?: DEFAULT_URL
+
+    /**
+     * Single load path (design decision 2): records the URL and logs it before
+     * loading. The `load: <url>` marker is the scriptable evidence for T-012.
+     */
+    private fun loadRadiance(url: String) {
+        currentUrl = url
+        Log.i(TAG, "load: $url")
+        webView.loadUrl(url)
     }
 
     private fun scheduleRetry(reason: String) {
@@ -178,7 +264,7 @@ class MainActivity : Activity() {
         val delayMs = RetryBackoff.delayMsForAttempt(retryAttempts)
         Log.w(TAG, "load failed ($reason) - retry #$retryAttempts in ${delayMs}ms")
         cancelPendingRetry()
-        val retry = Runnable { webView.loadUrl(RADIANCE_URL) }
+        val retry = Runnable { loadRadiance(storedUrl()) }
         pendingRetry = retry
         handler.postDelayed(retry, delayMs)
     }
