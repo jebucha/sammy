@@ -5,4 +5,6 @@
     <string name="url_field_label">Radiance URL</string>
     <string name="url_save">Save</string>
     <string name="url_invalid">Enter a valid http:// or https:// URL</string>
+    <string name="settings_hint">Hold anywhere for ~3 seconds to open Settings</string>
+    <string name="hold_progress_desc">Hold progress indicator</string>
 </resources>

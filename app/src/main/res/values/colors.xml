@@ -3,4 +3,12 @@
     <color name="ic_launcher_background">#101418</color>
     <!-- Inline validation error on the settings screen (design decision 3). -->
     <color name="error_red">#FFCF6679</color>
+    <!-- Hold-progress indicator (improve-settings-gesture design decision 2): faint
+         track, plus a dark halo under a light core arc so the fill reads on either
+         page theme (the radiance page renders in dark or light). -->
+    <color name="hold_progress_track">#55808080</color>
+    <color name="hold_progress_halo">#99000000</color>
+    <color name="hold_progress_arc">#FFFFFFFF</color>
+    <!-- First-run hint overlay background (improve-settings-gesture design decision 1). -->
+    <color name="hint_background">#B3101418</color>
 </resources>

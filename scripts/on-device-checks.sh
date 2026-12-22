@@ -17,6 +17,9 @@ SERIAL="${RADIANCE_SERIAL:-52038eabb840a3dd}"
 # design decision 1); the app itself reads the URL from its SharedPreferences
 # at runtime — see the change-url subcommand.
 RADIANCE_URL="http://192.168.1.79:8000/"
+# Substring of the first-run hint text (settings_hint in strings.xml): the dump
+# carries the full sentence; a stable substring keeps the match robust.
+HINT_TEXT="Hold anywhere"
 
 SUBCMD="${1:-}"
 EVIDENCE_DIR="${2:-evidence}"
@@ -36,6 +39,9 @@ Subcommands:
   persist          force-stop + relaunch; before/after screencaps (T-RADIANCE-DISPLAY-007)
   settings-gesture  hold gesture opens Settings; field shows the stored URL; back returns (T-RADIANCE-DISPLAY-011)
   settings-invalid  invalid URL rejected inline; stored URL unchanged (T-RADIANCE-DISPLAY-013)
+  first-run-hint    pm clear; hint shown within 8 s; tap dismisses; suppressed after relaunch (T-RADIANCE-DISPLAY-016)
+  hold-progress     indicator visible above the touch point during a hold; gone after (T-RADIANCE-DISPLAY-017)
+  hold-drift        small finger drift still opens Settings; deliberate drift does not (T-RADIANCE-DISPLAY-018)
   change-url        full URL-change cycle: invalid rejected, change persists across restart and reboot, default restored (T-RADIANCE-DISPLAY-012)
 
 Device serial: RADIANCE_SERIAL env var (default $SERIAL)
@@ -229,6 +235,68 @@ node = xml[start:end + 1] if start != -1 and end != -1 else ""
 t = re.search(r"text=\"([^\"]*)\"", node)
 sys.stdout.write(t.group(1) if t else "")
 ' "$1"
+}
+
+touch_center() {
+    # "cx cy" — the content view's center in the coordinate space `input` uses
+    # (the rotated logical space); same source as open_settings_via_gesture.
+    local xml pos
+    xml="$(uia_dump)"
+    pos="$(printf '%s' "$xml" | ui_center content)" || return 1
+    printf '%s\n' "$pos"
+}
+
+display_density() {
+    # Display density factor (240 dpi -> 1.5) for dp->px geometry. Density does
+    # not change with rotation, unlike the size spaces (see touch_center).
+    local dpi
+    dpi="$(sh_dev wm density 2>/dev/null | tr -d '\r' | grep -oE '[0-9]+' | head -1)"
+    [ -n "$dpi" ] || return 1
+    python3 -c "import sys; print(int(sys.argv[1]) / 160.0)" "$dpi"
+}
+
+png_box_diff() {
+    # png_box_diff <png-a> <png-b> <x0> <y0> <x1> <y1> — count of pixels in the
+    # box differing by more than 30 on any channel. Used by the hold-progress
+    # check: a mid-hold uiautomator dump cannot land inside the 3 s hold window
+    # (the page renders continuously, so the dump waits 2.8-10.5 s for UI idle —
+    # measured 2026-12-18), while screencap captures without waiting. Requires
+    # pngtopnm (netpbm) and python3, both Test Strategy prerequisites.
+    local tmpa tmpb out
+    tmpa="$(mktemp "${TMPDIR:-/tmp}/radiance-diff.XXXXXX")"
+    tmpb="$(mktemp "${TMPDIR:-/tmp}/radiance-diff.XXXXXX")"
+    pngtopnm "$1" > "$tmpa" 2>/dev/null || { rm -f "$tmpa" "$tmpb"; fail "pngtopnm failed on $1 (is netpbm installed?)"; }
+    pngtopnm "$2" > "$tmpb" 2>/dev/null || { rm -f "$tmpa" "$tmpb"; fail "pngtopnm failed on $2 (is netpbm installed?)"; }
+    out="$(python3 -c '
+import sys
+
+def read(path):
+    with open(path, "rb") as f:
+        header = []
+        while len(header) < 4:
+            line = f.readline()
+            if line.startswith(b"#"):
+                continue
+            header += line.split()
+        w, h = int(header[1]), int(header[2])
+        return w, h, f.read()
+
+wa, ha, a = read(sys.argv[1])
+wb, hb, b = read(sys.argv[2])
+if (wa, ha) != (wb, hb):
+    sys.exit("image sizes differ: %dx%d vs %dx%d" % (wa, ha, wb, hb))
+x0, y0, x1, y1 = (int(v) for v in sys.argv[3:7])
+n = 0
+for y in range(max(0, y0), min(y1, ha)):
+    row = y * wa * 3
+    for x in range(max(0, x0), min(x1, wa)):
+        i = row + x * 3
+        if max(abs(a[i] - b[i]), abs(a[i+1] - b[i+1]), abs(a[i+2] - b[i+2])) > 30:
+            n += 1
+print(n)
+' "$tmpa" "$tmpb" "$3" "$4" "$5" "$6")" || { rm -f "$tmpa" "$tmpb"; fail "png_box_diff failed"; }
+    rm -f "$tmpa" "$tmpb"
+    printf '%s\n' "$out"
 }
 
 open_settings_via_gesture() {
@@ -694,6 +762,173 @@ cmd_change_url() {
     log "change-url: full cycle passed — invalid rejected, change persisted across restart and reboot, default restored."
 }
 
+# --- Gesture-discoverability checks (improve-settings-gesture) ----------------
+
+cmd_first_run_hint() {
+    require_device
+    require_app_installed
+    # Preflight (design decision 5): pm clear resets app data irreversibly
+    # (stored URL, cookies, DOM storage). The production state is the default
+    # URL; a check must never silently wipe a custom URL.
+    local stored
+    stored="$(stored_url)"
+    [ "$stored" = "$RADIANCE_URL" ] ||
+        fail "stored URL is '$stored', not the default '$RADIANCE_URL' — pm clear would reset it; restore the default URL first (change-url)"
+    wake_screen
+    log "pm clear (a true first launch)..."
+    sh_dev pm clear "$PKG" >/dev/null || fail "pm clear failed"
+    sh_dev logcat -c 2>/dev/null || true
+    sh_dev am start -n "$COMPONENT" -W >/dev/null || fail "am start failed"
+    assert_resumed
+    # Evidence first (the hint is up from onCreate): the 8 s window (design
+    # decision 1) is running. A dump right after launch is fast — the page has
+    # not started its continuous chart rendering yet (measured ~2.7 s, vs
+    # 2.8-10.5 s once charts animate, 2026-12-18) — so the hint text lands
+    # inside the window; retry until it closes in case an attempt errors.
+    # The marker check runs first: the logcat buffer flushes fast under the
+    # page's render-jank spam, so the marker is read while it is fresh.
+    screencap first-run-hint
+    wait_for_marker "first-run hint - shown" 10 ||
+        fail "no '$TAG: first-run hint - shown' marker within 10s"
+    local xml="" hint=0 attempts=0
+    local deadline=$((SECONDS + 6))
+    while (( SECONDS < deadline )); do
+        attempts=$((attempts + 1))
+        if xml="$(sh_dev uiautomator dump /sdcard/radiance_ui.xml >/dev/null 2>&1 &&
+                   sh_dev cat /sdcard/radiance_ui.xml | tr -d '\r')"; then
+            hint="$(printf '%s' "$xml" | grep -cF "$HINT_TEXT" || true)"
+            [ "$hint" -gt 0 ] && break
+        fi
+        sleep 1
+    done
+    [ "$hint" -gt 0 ] ||
+        fail "hint text not found in $attempts dump attempt(s) within the 8 s window"
+    log "hint shown within 8 s ($attempts dump attempt(s)); screencap: first-run-hint."
+    # The first touch dismisses the hint (design decision 1)...
+    local pos cx cy
+    pos="$(printf '%s' "$xml" | ui_center content)" || fail "could not read the screen center from the UI dump"
+    cx="${pos%% *}"; cy="${pos#* }"
+    sh_dev input tap "$cx" "$cy"
+    sleep 1.5
+    xml="$(uia_dump)"
+    [ "$(printf '%s' "$xml" | grep -cF "$HINT_TEXT" || true)" = 0 ] ||
+        fail "hint is still present after the dismiss tap"
+    assert_display_resumed
+    # ...and never returns: force-stop + relaunch (the flag was set at show time).
+    sh_dev am force-stop "$PKG"
+    sh_dev am start -n "$COMPONENT" -W >/dev/null || fail "am start failed (suppression relaunch)"
+    assert_resumed
+    sleep 2
+    xml="$(uia_dump)"
+    [ "$(printf '%s' "$xml" | grep -cF "$HINT_TEXT" || true)" = 0 ] ||
+        fail "hint reappeared after relaunch — the shown-flag is not suppressing it"
+    log "first-run-hint: shown within 8 s, dismissed by the first touch (display stayed resumed), suppressed after relaunch."
+    log "Visual check (manual, record in task log): first-run-hint.png shows the hint; the 8 s auto-dismiss path is owner-observed (task 3.4)."
+}
+
+cmd_hold_progress() {
+    require_device
+    require_app_installed
+    wake_screen
+    # ensure_display_foreground, NOT ensure_app_foreground: the latter matches
+    # any activity of the package, so a stale SettingsActivity would invalidate
+    # the check (archived as-built D3).
+    ensure_display_foreground
+    local pos cx cy
+    pos="$(touch_center)" || fail "could not read the screen center from the UI dump"
+    cx="${pos%% *}"; cy="${pos#* }"
+    # Expected indicator geometry, mirroring HoldProgressView/MainActivity:
+    # a 44 dp ring centered on the touch point's x, its bottom 80 dp above the
+    # fingertip, clamped to the window (the center touch is never clamped).
+    local dens box bx0 by0 bx1 by1
+    dens="$(display_density)" || fail "could not read the display density"
+    box="$(DENS="$dens" CX="$cx" CY="$cy" python3 -c '
+import os
+d = float(os.environ["DENS"])
+size = int(44 * d)   # HoldProgressView.INDICATOR_SIZE_DP
+off = int(80 * d)    # HoldProgressView.FINGER_OFFSET_DP
+cx, cy, m = int(os.environ["CX"]), int(os.environ["CY"]), 20
+x, y = cx - size // 2, cy - off - size
+print(x - m, y - m, x + size + m, y + size + m)
+')" || fail "could not compute the expected indicator box"
+    read -r bx0 by0 bx1 by1 <<< "$box"
+    log "hold at $cx $cy; expected indicator box ($bx0,$by0)-($bx1,$by1) at density $dens"
+    # Baseline + chart-drift noise floor, both before the hold (the radiance
+    # charts render continuously, so every capture carries drift).
+    screencap hp-base1
+    sleep 1.3
+    screencap hp-base2
+    local noise signal post_diff sub_diff threshold
+    noise="$(png_box_diff "$EVIDENCE_DIR/hp-base1.png" "$EVIDENCE_DIR/hp-base2.png" "$bx0" "$by0" "$bx1" "$by1")"
+    # Inject the ~3.5 s hold in the background; capture at ~1.6 s so the
+    # snapshot lands ~1.7-2.1 s in (the ring ~50% filled; the arc's sweep is
+    # pixel-level and owner-observed — the script check proves presence and
+    # position). Margins measured 2026-12-18: signal 795-1351 with noise 0,
+    # threshold noise+600; the snapshot stays ~1 s clear of the 3.0 s hold
+    # completion (a late capture would see the Settings transition instead).
+    sh_dev input swipe "$cx" "$cy" "$cx" "$cy" 3500 &
+    local swipe_pid=$!
+    sleep 1.6
+    screencap hp-mid
+    wait "$swipe_pid" 2>/dev/null || true
+    signal="$(png_box_diff "$EVIDENCE_DIR/hp-base1.png" "$EVIDENCE_DIR/hp-mid.png" "$bx0" "$by0" "$bx1" "$by1")"
+    threshold=$((noise + 600))
+    [ "$signal" -ge "$threshold" ] ||
+        fail "hold-progress indicator not visible at the expected position during the hold (changed=$signal, noise=$noise, need >= $threshold)"
+    # The hold completes: Settings opens...
+    assert_settings_open
+    log "indicator visible during the hold (changed=$signal vs noise=$noise); hold opened Settings."
+    # ...and the indicator is gone once the hold ends (back to the display)...
+    sh_dev input keyevent KEYCODE_BACK
+    sleep 1.5
+    assert_display_resumed
+    screencap hp-post
+    post_diff="$(png_box_diff "$EVIDENCE_DIR/hp-base1.png" "$EVIDENCE_DIR/hp-post.png" "$bx0" "$by0" "$bx1" "$by1")"
+    [ "$post_diff" -le "$threshold" ] ||
+        fail "hold-progress indicator still present after the hold ended (changed=$post_diff, threshold=$threshold)"
+    # ...a sub-timeout hold (~800 ms) leaves nothing behind after the lift.
+    sh_dev input swipe "$cx" "$cy" "$cx" "$cy" 800
+    sleep 1.2
+    screencap hp-sub
+    sub_diff="$(png_box_diff "$EVIDENCE_DIR/hp-base1.png" "$EVIDENCE_DIR/hp-sub.png" "$bx0" "$by0" "$bx1" "$by1")"
+    [ "$sub_diff" -le "$threshold" ] ||
+        fail "hold-progress indicator survived a sub-timeout hold (changed=$sub_diff, threshold=$threshold)"
+    log "hold-progress: ring present during the hold, gone after completion and after a sub-timeout hold (post=$post_diff, sub=$sub_diff)."
+    log "Visual check (manual, record in task log): hp-mid.png shows the ring filling above the fingertip; the arc's visual fill is owner-observed (task 3.4)."
+}
+
+cmd_hold_drift() {
+    require_device
+    require_app_installed
+    wake_screen
+    ensure_display_foreground
+    local pos cx cy
+    pos="$(touch_center)" || fail "could not read the screen center from the UI dump"
+    cx="${pos%% *}"; cy="${pos#* }"
+    # (a) Small drift (~40 px, inside the 48 dp ≈ 72 px per-axis tolerance at
+    # 1.5x): the finger travels cx -> cx+40 over the swipe, so at t=3 s the
+    # drift is ~34 px — the hold completes and Settings opens.
+    log "(a) small-drift hold: input swipe $cx $cy $((cx + 40)) $cy 3500"
+    sh_dev input swipe "$cx" "$cy" "$((cx + 40))" "$cy" 3500
+    sleep 1.5
+    assert_settings_open
+    sh_dev input keyevent KEYCODE_BACK
+    sleep 1.5
+    assert_display_resumed
+    log "(a) small drift (~40 px) opened Settings; back returned to the display."
+    # (b) Deliberate drift (~400 px, far beyond tolerance): cancelled at ~0.6 s,
+    # Settings must not open and the display stays resumed.
+    log "(b) large-drift hold: input swipe $cx $cy $((cx + 400)) $cy 3500"
+    sh_dev input swipe "$cx" "$cy" "$((cx + 400))" "$cy" 3500
+    sleep 2
+    if activity_foreground SettingsActivity; then
+        fail "(b) the large-drift hold opened Settings — the movement tolerance is too wide"
+    fi
+    assert_display_resumed
+    screencap hold-drift
+    log "hold-drift: small drift (~40 px) opened Settings; large drift (~400 px) did not — the display stayed resumed."
+}
+
 case "$SUBCMD" in
     install)          cmd_install ;;
     launch)           cmd_launch ;;
@@ -705,6 +940,9 @@ case "$SUBCMD" in
     persist)          cmd_persist ;;
     settings-gesture) cmd_settings_gesture ;;
     settings-invalid) cmd_settings_invalid ;;
+    first-run-hint)   cmd_first_run_hint ;;
+    hold-progress)    cmd_hold_progress ;;
+    hold-drift)       cmd_hold_drift ;;
     change-url)       cmd_change_url ;;
     ""|-h|--help)     usage ;;
     *)                log "unknown subcommand: $SUBCMD"; usage ;;

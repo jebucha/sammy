@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Named ids for the programmatic SettingsActivity views: R.id.* must exist
-         as a resource, and these ids are what the acceptance script targets via
-         uiautomator dump (design decision 3). -->
+    <!-- Named ids for the programmatic views (SettingsActivity, the hold-progress
+         indicator): R.id.* must exist as a resource, and these ids are what the
+         acceptance script targets via uiautomator dump (design decision 3). -->
     <item name="url_field" type="id" />
     <item name="url_error" type="id" />
     <item name="save_button" type="id" />
+    <item name="hold_progress" type="id" />
 </resources>
